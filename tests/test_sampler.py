@@ -1,9 +1,10 @@
-import pytest
 from unittest.mock import MagicMock, patch
+
 import mido
+import pytest
 
 # Importing directly from your main package
-from piano_sampler.main import Sampler, make_note_handler
+from piano_sampler.main import Sampler, main, make_note_handler
 
 
 @pytest.fixture
@@ -102,3 +103,82 @@ def test_sustain_pedal_logic(sampler):
         # NOW the queued note should stop
         mock_stop.assert_called_once_with(60)
         assert len(sampler.note_off_q) == 0
+
+
+def test_note_on_velocity_zero_is_note_off(sampler):
+    """Many keyboards send "note on, velocity 0" to release a key."""
+    handler = make_note_handler(sampler)
+
+    with patch.object(sampler, "play") as mock_play, patch.object(sampler, "stop") as mock_stop:
+        handler(mido.Message("note_on", note=60, velocity=0))
+        mock_play.assert_not_called()
+        mock_stop.assert_called_once_with(60)
+
+
+def test_note_on_velocity_zero_is_held_by_pedal(sampler):
+    """A velocity-0 release while the pedal is down waits for the pedal."""
+    handler = make_note_handler(sampler)
+    handler(mido.Message("control_change", control=64, value=127))
+
+    with patch.object(sampler, "stop") as mock_stop:
+        handler(mido.Message("note_on", note=60, velocity=0))
+        mock_stop.assert_not_called()
+        assert sampler.note_off_q == [60]
+
+
+def test_note_off_is_queued_once(sampler):
+    """Releasing the same key twice under the pedal stops it only once."""
+    handler = make_note_handler(sampler)
+    handler(mido.Message("control_change", control=64, value=127))
+    handler(mido.Message("note_off", note=60))
+    handler(mido.Message("note_off", note=60))
+    assert sampler.note_off_q == [60]
+
+    with patch.object(sampler, "stop") as mock_stop:
+        handler(mido.Message("control_change", control=64, value=0))
+        mock_stop.assert_called_once_with(60)
+
+
+@pytest.mark.parametrize(
+    ("value", "pressed"), [(0, False), (1, False), (63, False), (64, True), (127, True)]
+)
+def test_sustain_pedal_threshold(sampler, value, pressed):
+    """CC 64 values 64-127 mean pressed, 0-63 released (MIDI spec)."""
+    handler = make_note_handler(sampler)
+    handler(mido.Message("control_change", control=64, value=value))
+    assert sampler.pedal_pressed is pressed
+
+
+def test_stop_all(sampler):
+    """stop_all fades every note out and drops notes held by the pedal."""
+    sampler.sounds[62] = MagicMock()
+    sampler.pedal_pressed = True
+    sampler.note_off_q = [60, 62]
+
+    sampler.stop_all()
+
+    sampler.sounds[60].fadeout.assert_called_once()
+    sampler.sounds[62].fadeout.assert_called_once()
+    assert sampler.note_off_q == []
+    assert sampler.pedal_pressed is False
+
+
+def test_packaged_samples_load(mock_mixer):
+    """With no samples_path the samples packaged with piano-sampler are used."""
+    s = Sampler(mix=mock_mixer, samples_path=None)
+    assert len(s.sounds) == len(s.id_to_file) == 72
+
+
+def test_missing_samples_path_falls_back_to_packaged(mock_mixer, tmp_path):
+    """A samples_path that doesn't exist (the CLI default) uses the packaged samples."""
+    s = Sampler(mix=mock_mixer, samples_path=tmp_path / "piano_samples.zip")
+    assert len(s.sounds) == 72
+
+
+def test_list_ports_shows_indices(caplog):
+    """--list-ports prints the 0-based index used by --port."""
+    with patch("piano_sampler.main.mido.get_input_names", return_value=["Keys A", "Keys B"]):
+        with caplog.at_level("INFO"):
+            main(["--list-ports"])
+    assert "0: Keys A" in caplog.text
+    assert "1: Keys B" in caplog.text
